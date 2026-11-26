@@ -10,7 +10,6 @@ import (
 	"os"
 	"reflect"
 	"runtime"
-	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -1538,10 +1537,9 @@ func footprintContext(reqType schemas.RequestType, i int) *schemas.BifrostContex
 }
 
 // footprintMeasure runs f and returns the bytes it allocated and the peak heap above the starting
-// live heap. GC runs often meanwhile, so the peak is close to what f keeps reachable.
+// live heap. The sampler collects before every reading, so the peak is what f keeps reachable.
 func footprintMeasure(f func()) (allocated, peak uint64) {
 	base := liveHeap()
-	defer debug.SetGCPercent(debug.SetGCPercent(10))
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	top := base
@@ -1555,9 +1553,9 @@ func footprintMeasure(f func()) (allocated, peak uint64) {
 				return
 			default:
 			}
+			runtime.GC()
 			runtime.ReadMemStats(&m)
 			top = max(top, m.HeapAlloc)
-			time.Sleep(time.Millisecond)
 		}
 	}()
 	f()
@@ -1612,6 +1610,18 @@ func footprintScrape(p *PrometheusPlugin, encoding string) (sink *footprintSink,
 		_ = ctx.Response.BodyWriteTo(sink)
 	})
 	return sink, allocated, peak
+}
+
+// footprintScrapeTime times one uncompressed scrape with no heap sampling running beside it.
+func footprintScrapeTime(p *PrometheusPlugin) time.Duration {
+	var req fasthttp.Request
+	req.SetRequestURI("http://bifrost/metrics")
+	var ctx fasthttp.RequestCtx
+	ctx.Init(&req, nil, nil)
+	start := time.Now()
+	p.ServeMetrics(&ctx)
+	_ = ctx.Response.BodyWriteTo(&footprintSink{})
+	return time.Since(start)
 }
 
 // footprintKeyCount is the number of virtual keys the footprint benchmarks record: BIFROST_TELEMETRY_BENCH_KEYS, default 7001.
@@ -1683,7 +1693,7 @@ func BenchmarkPerKeyFootprint(b *testing.B) {
 	mc := footprintCatalog(b)
 	for _, scenario := range []string{"unary", "stream"} {
 		b.Run(scenario, func(b *testing.B) {
-			var heap, series, text, alloc, peak, gzText, gzAlloc, gzPeak float64
+			var heap, series, text, alloc, peak, gzText, gzAlloc, gzPeak, scrapeTime float64
 			for b.Loop() {
 				before := liveHeap()
 				p, err := Init(&Config{}, mc, bifrost.NewDefaultLogger(schemas.LogLevelError))
@@ -1702,6 +1712,7 @@ func BenchmarkPerKeyFootprint(b *testing.B) {
 				gzText += float64(sink.bytes)
 				gzAlloc += float64(allocated)
 				gzPeak += float64(top)
+				scrapeTime += float64(footprintScrapeTime(p))
 				runtime.KeepAlive(p)
 			}
 			per := float64(b.N) * float64(keys)
@@ -1711,6 +1722,7 @@ func BenchmarkPerKeyFootprint(b *testing.B) {
 			b.ReportMetric(text/per, "scrape-B/key")
 			b.ReportMetric(alloc/per, "scrape-alloc-B/key")
 			b.ReportMetric(peak/per, "scrape-peak-B/key")
+			b.ReportMetric(scrapeTime/per, "scrape-ns/key")
 			b.ReportMetric(gzText/per, "gzip-scrape-B/key")
 			b.ReportMetric(gzAlloc/per, "gzip-scrape-alloc-B/key")
 			b.ReportMetric(gzPeak/per, "gzip-scrape-peak-B/key")
