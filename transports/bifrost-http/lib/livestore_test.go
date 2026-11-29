@@ -331,7 +331,8 @@ func TestProviderKeyWritesReachMemoryThroughTheDatabase(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, 3.0, inMemory.Weight)
 
-	require.NoError(t, cfg.RemoveProviderKey(ctx, schemas.OpenAI, "k2"))
+	_, err = cfg.RemoveProviderKey(ctx, schemas.OpenAI, "k2")
+	require.NoError(t, err)
 	_, ok = storedKey(cfg, schemas.OpenAI, "k2")
 	require.False(t, ok)
 
@@ -379,10 +380,10 @@ func TestDBLookupRetryRereadsAFailedRead(t *testing.T) {
 	require.Equal(t, int32(2), reads.Load(), "the failed read and one retry")
 }
 
-// TestRemoveProviderKeyCatchesUpWhenTheRowIsAlreadyGone checks a retried key delete whose row is
-// already gone, as after a delete whose refresh failed: it still answers not found, and memory and
-// the keys requests are served from drop the key, so the retry converges.
-func TestRemoveProviderKeyCatchesUpWhenTheRowIsAlreadyGone(t *testing.T) {
+// TestRemoveProviderKeyLeavesMemoryWhenTheRowIsAlreadyGone checks a key delete whose row is already
+// gone, as after a delete made elsewhere: it answers not found and leaves memory and the keys
+// requests are served from as they are, since this delete removed nothing.
+func TestRemoveProviderKeyLeavesMemoryWhenTheRowIsAlreadyGone(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
 	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
@@ -401,24 +402,17 @@ func TestRemoveProviderKeyCatchesUpWhenTheRowIsAlreadyGone(t *testing.T) {
 	_, ok := storedKey(cfg, schemas.OpenAI, "k2")
 	require.True(t, ok)
 
-	require.ErrorIs(t, cfg.RemoveProviderKey(ctx, schemas.OpenAI, "k2"), ErrNotFound)
+	_, err = cfg.RemoveProviderKey(ctx, schemas.OpenAI, "k2")
+	require.ErrorIs(t, err, ErrNotFound)
 	_, ok = storedKey(cfg, schemas.OpenAI, "k2")
-	require.False(t, ok, "the live record still holds the deleted key")
+	require.True(t, ok, "memory is left as it is")
 	keys, err := NewBaseAccount(cfg).GetKeysForProvider(ctx, schemas.OpenAI)
 	require.NoError(t, err)
 	var ids []string
 	for _, k := range keys {
 		ids = append(ids, k.ID)
 	}
-	require.Equal(t, []string{"k1"}, ids, "requests are still served the deleted key")
-
-	// With the provider's row gone too the answer stays not found and the key is dropped. A key
-	// delete never reads its provider, so the provider record stays until its own delete arrives.
-	_, err = cfg.ConfigStore.DeleteProvider(ctx, schemas.OpenAI)
-	require.NoError(t, err)
-	require.ErrorIs(t, cfg.RemoveProviderKey(ctx, schemas.OpenAI, "k1"), ErrNotFound)
-	_, ok = storedKey(cfg, schemas.OpenAI, "k1")
-	require.False(t, ok)
+	require.ElementsMatch(t, []string{"k1", "k2"}, ids, "the keys served are left as they are")
 }
 
 // failingReads makes every read of table on db fail while it is on, as an unreachable database
@@ -486,7 +480,8 @@ func TestRemoveProviderKeyDropsTheKeyWithoutReadingTheDatabase(t *testing.T) {
 	}
 	cfg.ConfigStore = writeThenFailReads{ConfigStore: cfg.ConfigStore, reads: reads}
 
-	require.NoError(t, cfg.RemoveProviderKey(ctx, schemas.OpenAI, "k2"))
+	_, err := cfg.RemoveProviderKey(ctx, schemas.OpenAI, "k2")
+	require.NoError(t, err)
 	require.Zero(t, reads.failed.Load(), "the removal read nothing")
 	keys, err := NewBaseAccount(cfg).GetKeysForProvider(ctx, schemas.OpenAI)
 	require.NoError(t, err)
@@ -828,7 +823,7 @@ func TestMCPClientWritesReachMemoryThroughTheDatabase(t *testing.T) {
 
 	_, err = c.ConfigStore.DeleteMCPClientConfig(ctx, client.ID)
 	require.NoError(t, err)
-	require.NoError(t, c.RemoveMCPClient(ctx, client.ID))
+	require.NoError(t, c.RemoveMCPClient(ctx, client.ID, nil))
 	_, err = account.GetConfigForMCPClient(client.ID)
 	require.ErrorIs(t, err, ErrNotFound, "a removed client leaves memory")
 }
