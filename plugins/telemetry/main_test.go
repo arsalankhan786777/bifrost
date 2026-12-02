@@ -40,6 +40,16 @@ func newTestPlugin(t *testing.T) *PrometheusPlugin {
 	return p
 }
 
+// newKeyLabelPlugin is newTestPlugin with the virtual key labels turned on.
+func newKeyLabelPlugin(t *testing.T) *PrometheusPlugin {
+	t.Helper()
+	p, err := Init(&Config{VirtualKeyLabelsEnabled: boolPtr(true)}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	return p
+}
+
 // newHookContext returns a BifrostContext primed the way the plugin pipeline primes it before
 // PostLLMHook: PreLLMHook has run, so startTimeKey and activeRequestTypeKey are set. Without
 // startTimeKey, PostLLMHook logs a warning and records nothing.
@@ -948,6 +958,89 @@ func TestHTTPMiddlewareReplacesInvalidUTF8InDimensionHeaders(t *testing.T) {
 		}
 	}
 	t.Fatal("no http_requests_total series with env=\"bad\ufffdval\"")
+}
+
+// The virtual key labels are on every per-key metric family only when the setting is on. With
+// it off, the default, requests by different keys land on the same series.
+func TestVirtualKeyLabelsFollowTheSetting(t *testing.T) {
+	families := []string{
+		"bifrost_upstream_requests_total", "bifrost_upstream_latency_seconds",
+		"bifrost_mcp_client_operation_duration_seconds", "bifrost_a2a_client_operation_duration_seconds",
+		"bifrost_relay_operation_duration_seconds", "bifrost_relay_cost_total",
+	}
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%v", enabled), func(t *testing.T) {
+			cfg := &Config{CustomLabels: []string{"virtual_key_id", "region"}}
+			if enabled {
+				cfg.VirtualKeyLabelsEnabled = boolPtr(true)
+			}
+			p, err := Init(cfg, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+			if err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			defer p.Cleanup()
+			mcpResp := &schemas.BifrostMCPResponse{ExtraFields: schemas.BifrostMCPResponseExtraFields{
+				MCPRequestType: schemas.MCPRequestTypeChatToolCall, ClientName: "ctx7", ToolName: "query-docs", Latency: 250,
+			}}
+			for key := range 2 {
+				ctx := footprintContext(schemas.ChatCompletionRequest, key)
+				// A dimension named like the label must not bring it back as a custom label.
+				ctx.SetValue(schemas.BifrostContextKeyDimensions, map[string]string{"virtual_key_id": "from-header", "region": "eu"})
+				if _, _, err := p.PostLLMHook(ctx, footprintResponse(schemas.ChatCompletionRequest, 0), nil); err != nil {
+					t.Fatalf("PostLLMHook: %v", err)
+				}
+				if _, _, err := p.PostMCPHook(ctx, mcpResp, nil); err != nil {
+					t.Fatalf("PostMCPHook: %v", err)
+				}
+				for _, scenario := range []string{"a2a", "relay"} {
+					if err := p.Inject(context.Background(), footprintTrace(scenario, key)); err != nil {
+						t.Fatalf("Inject %s: %v", scenario, err)
+					}
+				}
+			}
+			waitForCounter(t, p.registry, "bifrost_upstream_requests_total", 2)
+			waitForSamples(t, p, "bifrost_upstream_latency_seconds", 2)
+
+			mfs, err := p.registry.Gather()
+			if err != nil {
+				t.Fatalf("Gather: %v", err)
+			}
+			wantSeries := 1
+			if enabled {
+				wantSeries = 2
+			}
+			keyIDs := []string{fmt.Sprintf("%s%012d", footprintKeyPrefix, 0), fmt.Sprintf("%s%012d", footprintKeyPrefix, 1)}
+			seen := map[string]int{}
+			for _, mf := range mfs {
+				if !slices.Contains(families, mf.GetName()) {
+					continue
+				}
+				seen[mf.GetName()] = len(mf.GetMetric())
+				for i, m := range mf.GetMetric() {
+					labels := map[string]string{}
+					for _, l := range m.GetLabel() {
+						labels[l.GetName()] = l.GetValue()
+					}
+					id, hasID := labels["virtual_key_id"]
+					_, hasName := labels["virtual_key_name"]
+					if hasID != enabled || hasName != enabled {
+						t.Errorf("%s series %d: virtual_key_id present=%v virtual_key_name present=%v, want both %v", mf.GetName(), i, hasID, hasName, enabled)
+					}
+					if enabled && !slices.Contains(keyIDs, id) {
+						t.Errorf("%s series %d: virtual_key_id = %q, want one of %v", mf.GetName(), i, id, keyIDs)
+					}
+					if labels["team_name"] != "engineering" {
+						t.Errorf("%s series %d: team_name = %q, want engineering", mf.GetName(), i, labels["team_name"])
+					}
+				}
+			}
+			for _, name := range families {
+				if seen[name] != wantSeries {
+					t.Errorf("%s has %d series for two keys, want %d", name, seen[name], wantSeries)
+				}
+			}
+		})
+	}
 }
 
 func TestSpliceLabelValues(t *testing.T) {
@@ -1903,16 +1996,18 @@ func footprintPopulate(b *testing.B, p *PrometheusPlugin, scenario string, keys 
 func BenchmarkPerKeyFootprint(b *testing.B) {
 	keys := footprintKeyCount(b)
 	mc := footprintCatalog(b)
-	for _, scenario := range []string{"unary", "stream", "mcp", "a2a", "relay"} {
+	// unary-nokeys is unary with the virtual key labels off, the default: nothing grows with keys.
+	for _, scenario := range []string{"unary", "stream", "mcp", "a2a", "relay", "unary-nokeys"} {
 		b.Run(scenario, func(b *testing.B) {
+			keyLabels := scenario != "unary-nokeys"
 			var heap, series, text, alloc, peak, gzText, gzAlloc, gzPeak, scrapeTime float64
 			for b.Loop() {
 				before := liveHeap()
-				p, err := Init(&Config{}, mc, bifrost.NewDefaultLogger(schemas.LogLevelError))
+				p, err := Init(&Config{VirtualKeyLabelsEnabled: &keyLabels}, mc, bifrost.NewDefaultLogger(schemas.LogLevelError))
 				if err != nil {
 					b.Fatalf("Init: %v", err)
 				}
-				footprintPopulate(b, p, scenario, keys)
+				footprintPopulate(b, p, strings.TrimSuffix(scenario, "-nokeys"), keys)
 				heap += float64(liveHeap() - before)
 
 				sink, allocated, top := footprintScrape(p, "")
@@ -1946,7 +2041,7 @@ func BenchmarkPerKeyFootprint(b *testing.B) {
 // many keys present: the hook plus the metric goroutine it starts, which the loop waits for.
 func BenchmarkRecordPerKey(b *testing.B) {
 	keys := footprintKeyCount(b)
-	p, err := Init(&Config{}, footprintCatalog(b), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	p, err := Init(&Config{VirtualKeyLabelsEnabled: boolPtr(true)}, footprintCatalog(b), bifrost.NewDefaultLogger(schemas.LogLevelError))
 	if err != nil {
 		b.Fatalf("Init: %v", err)
 	}
@@ -1975,7 +2070,7 @@ func BenchmarkRecordPerKey(b *testing.B) {
 // building it needs. Run it with -benchtime=1x.
 func BenchmarkPushGatewayPush(b *testing.B) {
 	keys := footprintKeyCount(b)
-	p, err := Init(&Config{}, footprintCatalog(b), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	p, err := Init(&Config{VirtualKeyLabelsEnabled: boolPtr(true)}, footprintCatalog(b), bifrost.NewDefaultLogger(schemas.LogLevelError))
 	if err != nil {
 		b.Fatalf("Init: %v", err)
 	}
