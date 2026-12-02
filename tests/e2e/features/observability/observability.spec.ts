@@ -58,6 +58,20 @@ test.describe('Observability', () => {
       expect(hasMetrics).toBe(true)
     })
 
+    test('should offer the virtual key and user label toggles on a profile, off by default', async ({ observabilityPage }) => {
+      await observabilityPage.selectConnector('otel')
+      // enableMetricsExport opens the profile's Metrics tab, where the label toggles live.
+      await observabilityPage.enableMetricsExport()
+
+      for (const testId of ['otel-virtual-key-labels-toggle', 'otel-user-labels-toggle']) {
+        const toggle = observabilityPage.page.getByTestId(testId)
+        await expect(toggle).toBeVisible()
+        await expect(toggle).toHaveAttribute('data-state', 'unchecked')
+        await toggle.click()
+        await expect(toggle).toHaveAttribute('data-state', 'checked')
+      }
+    })
+
     test('should toggle OTel connector', async ({ observabilityPage }) => {
       await observabilityPage.selectConnector('otel')
 
